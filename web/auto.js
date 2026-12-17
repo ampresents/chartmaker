@@ -16,8 +16,6 @@ const AUTO_DEFAULTS = {
   seconds: 10,     // 探索時間
 };
 const AUTO_POWER = [50, 100, 100];  // 強さの既定値 (%): 撃破役 100 秒、稼ぎ役 280 秒、Lv21 以降
-// 参加できる時間帯の既定値 [来る秒, 抜ける秒] (作戦の経過秒)
-const AUTO_AVAIL = [0, CHART_SEC];
 // Realm を担当できる範囲。0: なし (1st/2nd/3rd のみ)、1: Lv10 まで、2: Lv20 まで、3: Lv21 以降も
 const AUTO_TIERS = ["なし (1st/2nd/3rd のみ)", "Lv10 まで", "Lv20 まで", "Lv21 以降も"];
 const AUTO_TIER_MAX = [0, 10, 20, Infinity];
@@ -26,7 +24,6 @@ const AUTO_STAGGER = [0, 7, 15, 23, 37, 61];
 const AUTO_JOIN_FROM = [1, 6, 11, 16, 21];
 
 let autoRunning = null;  // 実行中の {stop: bool}
-let autoOnly = null;     // AI から読み込んだときだけ、作戦に使うプレイヤーの ID (Set)。null なら名前のある全員
 
 // 計算の合間に一度イベントを処理させる。setTimeout は裏のタブで 1 秒に 1 回まで絞られるので、MessageChannel を使う
 const autoChannel = new MessageChannel();
@@ -40,8 +37,7 @@ function autoLoad() {
   let d = {};
   try { d = JSON.parse(localStorage.getItem(AUTO_KEY)) || {}; } catch (e) { /* 壊れていたら既定値 */ }
   return { ...AUTO_DEFAULTS, ...d, power: d.power && typeof d.power === "object" ? d.power : {},
-    tier: d.tier && typeof d.tier === "object" ? d.tier : {},
-    avail: d.avail && typeof d.avail === "object" ? d.avail : {} };
+    tier: d.tier && typeof d.tier === "object" ? d.tier : {} };
 }
 
 function autoSave(s) {
@@ -50,8 +46,7 @@ function autoSave(s) {
 
 // ---------------------------------------------------------------- 作戦の組み立て
 
-// power[i] = [撃破役, 稼ぎ役, Lv21 以降] (0–1)。cfg は秒数の設定 (cfg.tier[i] は AUTO_TIERS の番号、省略で全員 3。
-// cfg.avail[i] は参加できる時間帯 [来る秒, 抜ける秒]、省略で全員 AUTO_AVAIL。出撃は来る秒以降、戦闘は抜ける秒までに終える)、
+// power[i] = [撃破役, 稼ぎ役, Lv21 以降] (0–1)。cfg は秒数の設定 (cfg.tier[i] は AUTO_TIERS の番号、省略で全員 3)、
 // p は方針のパラメータ。1 秒ずつ進め、開いたボスに撃破役を出し、残りの人は先の撃破役が足りる範囲で合流させる。
 // 戦闘の一覧 [{i, t, boss, level, sec, rate}] を返す
 function autoBuild(cfg, rawPower, p) {
@@ -61,10 +56,7 @@ function autoBuild(cfg, rawPower, p) {
   const can = (i, f) => f <= AUTO_TIER_MAX[tier[i]];
   // 担当できない階層帯の強さは 0 として扱う
   const power = autoMask(rawPower, tier);
-  const avail = cfg.avail || rawPower.map(() => AUTO_AVAIL);
-  const limit = (i) => Math.min(CHART_SEC, avail[i][1]);
-  const fitsI = (i, t, sec) => t >= avail[i][0] && t + lag + sec <= limit(i);
-  const ready = p.offset.map((o, i) => Math.max(o, avail[i][0]));
+  const ready = p.offset.slice();
   const all = power.map((_, i) => i);
   const kNeed = autoTeamSize(power, 0, all.filter((i) => tier[i] >= 2)) + p.kadd;
   const tNeed = autoTeamSize(power, 2, all.filter((i) => tier[i] >= 3));
@@ -79,6 +71,7 @@ function autoBuild(cfg, rawPower, p) {
     battles.push({ i, t, boss, level: floor, sec, rate });
     ready[i] = t + cool;
   };
+  const fits = (t, sec) => t + lag + sec <= CHART_SEC;
   // free の中で担当範囲が一番狭い人 (同じなら free の順)。Realm に回せる人を残すため
   const narrowest = (free, ok) => {
     let x = -1;
@@ -94,7 +87,7 @@ function autoBuild(cfg, rawPower, p) {
     }
     if (realmOpen === null && Object.keys(kills).length === 3 && t >= Math.max(...Object.values(kills)) + m) realmOpen = t;
     const free = [];
-    for (let i = 0; i < n; i++) if (ready[i] <= t && t + lag < limit(i)) free.push(i);
+    for (let i = 0; i < n; i++) if (ready[i] <= t) free.push(i);
     if (!free.length) continue;
     free.sort(order);
 
@@ -102,9 +95,8 @@ function autoBuild(cfg, rawPower, p) {
     if (realmOpen === null) {
       if (t >= openReg) {
         for (const b of AUTO_REG) {
-          const x = b in kills ? -1 : narrowest(free, (i) => fitsI(i, t, AUTO_REG_SEC));
-          if (x >= 0) {
-            go(free.splice(x, 1)[0], t, b, AUTO_REG_SEC, 1);
+          if (!(b in kills) && free.length && fits(t, AUTO_REG_SEC)) {
+            go(free.splice(narrowest(free, () => true), 1)[0], t, b, AUTO_REG_SEC, 1);
             kills[b] = t + lag + AUTO_REG_SEC;
           }
         }
@@ -114,15 +106,15 @@ function autoBuild(cfg, rawPower, p) {
       const k = floor <= 20 ? 0 : 2;
       if (floor <= 10) {
         const sec = realmLow[floor - 1];
-        const x = narrowest(free, (i) => can(i, floor) && fitsI(i, t, sec));
-        if (x >= 0) {
+        const x = narrowest(free, (i) => can(i, floor));
+        if (x >= 0 && fits(t, sec)) {
           go(free.splice(x, 1)[0], t, "Realm_boss", sec, 1);
           rkill = t + lag + sec;
         }
       } else if (!stuck[k / 2]) {
         const sec = realmSec(floor);
-        const team = autoPickKillers(free.filter((i) => can(i, floor) && fitsI(i, t, sec)), power, k, p.killer);
-        if (team) {
+        const team = autoPickKillers(free.filter((i) => can(i, floor)), power, k, p.killer);
+        if (team && fits(t, sec)) {
           for (const i of team) {
             free.splice(free.indexOf(i), 1);
             go(i, t, "Realm_boss", sec, Math.min(power[i][k], 1));
@@ -141,7 +133,7 @@ function autoBuild(cfg, rawPower, p) {
     const events = autoUpcoming(t, floor, kills, realmOpen, rkill, cfg, need, realmSec);
     let j = 0;
     while (free.length) {
-      const x = free.findIndex((i) => alive.some((b) => b !== "Realm_boss" || can(i, floor)) && autoSpare(i, ready, events, p.slack, can, limit, lag));
+      const x = free.findIndex((i) => alive.some((b) => b !== "Realm_boss" || can(i, floor)) && autoSpare(i, ready, events, p.slack, can));
       if (x < 0) break;
       const i = free.splice(x, 1)[0];
       const opts = alive.filter((b) => b !== "Realm_boss" || can(i, floor));
@@ -151,16 +143,16 @@ function autoBuild(cfg, rawPower, p) {
       else if (floor <= 10) [sec, rate] = [realmLow[floor - 1], 1];
       else if (floor <= 20) [sec, rate] = [grindSec, power[i][1]];
       else [sec, rate] = [topSec, power[i][2]];
-      if (fitsI(i, t, sec)) go(i, t, b, sec, rate);
+      if (fits(t, sec)) go(i, t, b, sec, rate);
     }
   }
-  autoFill(cfg, power, can, battles, avail);
+  autoFill(cfg, power, can, battles);
   return battles;
 }
 
 // 1 クール以上空いている所に、階層の進み (各ボスの撃破時刻) を変えない戦闘を足す。足した分だけ予定スコアが増える。
 // calc_level と同じ数え方で、各階のボスに合流できる出撃時刻の範囲を求め、空きごとに一番点の高い戦闘を入れる
-function autoFill(cfg, power, can, battles, avail) {
+function autoFill(cfg, power, can, battles) {
   const { lag, cool, realmLow, grindSec, topSec } = cfg;
   const end = (b) => b.t + lag + b.sec;
   // floors[f] = {reg: {boss: 撃破の終了時刻}, realm: {push: 最初の出撃, end: 撃破の終了時刻}}
@@ -198,20 +190,18 @@ function autoFill(cfg, power, can, battles, avail) {
 
   // i が t に出撃して spans の s に合流する戦闘。できなければ null
   const make = (i, t, s) => {
-    if (t < avail[i][0]) return null;
-    const lim = Math.min(CHART_SEC, avail[i][1]);
     let sec = AUTO_REG_SEC, rate = 1;
     if (s.boss === "Realm_boss") {
       if (!can(i, s.f)) return null;
       if (s.f <= 10) sec = realmLow[s.f - 1];
       else [sec, rate] = s.f <= 20 ? [grindSec, power[i][1]] : [topSec, power[i][2]];
-      // 時間切れになる (または途中で抜ける) 稼ぎ役は、戦える秒数の分だけ与える見積もり
-      const left = lim - lag - t;
+      // 時間切れになる稼ぎ役は、戦える秒数の分だけ与える見積もり
+      const left = CHART_SEC - lag - t;
       if (left < sec && s.f > 10) { rate *= left / sec; sec = left; }
       if (t + lag + sec < s.hi) return null;
     }
     rate = Math.round(rate * 100) / 100; // 作戦には小数 2 桁で書くので、見積もりも合わせる
-    if (sec < 1 || rate < 0.01 || t + lag + sec > lim) return null;
+    if (sec < 1 || rate < 0.01 || t + lag + sec > CHART_SEC) return null;
     return { i, t, boss: s.boss, level: levelAt(t), sec, rate };
   };
 
@@ -227,7 +217,7 @@ function autoFill(cfg, power, can, battles, avail) {
       const memo = new Map(), spanOfMine = (b) => memo.has(b) ? memo.get(b) : memo.set(b, spanOf(b)).get(b);
       let best = null, bestScore = 0, moved = null;
       for (let k = 0; k <= mine.length; k++) {
-        const lo = k ? mine[k - 1].t + cool : Math.max(1, avail[i][0]);
+        const lo = k ? mine[k - 1].t + cool : 1;
         // 隙間がなく、次の戦闘もずらせないなら入らない
         if (k < mine.length && lo > mine[k].t - cool && !spanOfMine(mine[k])) continue;
         for (const s of spans) {
@@ -295,13 +285,12 @@ function autoUpcoming(t, floor, kills, realmOpen, rkill, cfg, need, realmSec) {
   return ev.map(([at, d, f]) => [at, (c += d), (r += f ? d : 0), f]);
 }
 
-// i を今合流させても、ほかの人で先の撃破役が足りるか。Realm の分は、その階層を担当できる人で足りるか。
-// 途中で抜ける人は、その時刻に 1st/2nd/3rd も終えられないなら数えない (最後までいる人は今までどおり数える)
-function autoSpare(i, ready, events, slack, can, limit, lag) {
+// i を今合流させても、ほかの人で先の撃破役が足りるか。Realm の分は、その階層を担当できる人で足りるか
+function autoSpare(i, ready, events, slack, can) {
   for (const [tau, c, r, f] of events) {
     let k = 0, kr = 0;
     for (let j = 0; j < ready.length; j++) {
-      if (j === i || ready[j] > tau || (limit(j) < CHART_SEC && tau + lag + AUTO_REG_SEC > limit(j))) continue;
+      if (j === i || ready[j] > tau) continue;
       k++;
       if (f && can(j, f)) kr++;
     }
@@ -409,7 +398,7 @@ async function autoSearch(cfg, power, seconds, run, onProgress) {
 
 // 作戦に使うプレイヤー [{id, name, temp}]。名前のある人がいなければ、先頭の列から人数分に仮の名前を付ける
 function autoPlayers() {
-  const named = state.players.filter((p) => p.name && (!autoOnly || autoOnly.has(p.id)));
+  const named = state.players.filter((p) => p.name);
   if (named.length) return named.map((p) => ({ id: p.id, name: p.name, temp: false }));
   const count = clamp(Number(autoLoad().count) || state.players.length, 1, state.players.length);
   return state.players.slice(0, count).map((p, i) => ({ id: p.id, name: autoTempName(i), temp: true }));
@@ -447,28 +436,12 @@ function autoTierApply(tr) {
   tr.querySelectorAll(".auto-pct").forEach((el, k) => { el.disabled = t < (k < 2 ? 2 : 3); });
 }
 
-// 参加できる時間帯 [来る秒, 抜ける秒]。壊れていれば既定値
-function autoAvailOf(s, id) {
-  const a = s.avail[id];
-  return Array.isArray(a) && a.length === 2 && a.every(Number.isFinite) && 0 <= a[0] && a[0] < a[1] && a[1] <= CHART_SEC
-    ? a : AUTO_AVAIL;
-}
-
-// 分の入力欄 (0–60、小数可)
-function autoMinInput(sec, title) {
-  return h("input", { type: "number", min: 0, max: CHART_SEC / 60, step: "any", value: String(+(sec / 60).toFixed(2)),
-    title, class: "auto-min", onchange: () => autoStore() });
-}
-
 function autoTierOf(s, id) {
   const t = s.tier[id];
   return Number.isInteger(t) && t >= 0 && t < AUTO_TIERS.length ? t : AUTO_TIER;
 }
 
-// only: AI から読み込んだプレイヤーの ID (Set)。ボタンから開いたときは null で、名前のある全員を使う
-function openAutoDialog(only = null) {
-  autoOnly = only;
-  $("#auto-only").hidden = !only;
+function openAutoDialog() {
   const s = autoLoad();
   $("#auto-realm-low").value = s.realmLow.join(", ");
   $("#auto-kill-sec").value = s.killSec;
@@ -494,10 +467,8 @@ function autoRenderPlayers() {
     const inputs = v.map((x, k) => autoPowerInput(x, labels[k], () => autoStore()));
     inputs.forEach((el, k) => { el.dataset.k = k; });
     const sel = autoTierSelect(String(autoTierOf(s, p.id)), () => { autoTierApply(tr); autoStore(); });
-    const [from, to] = autoAvailOf(s, p.id);
     const tr = h("tr", {}, h("td", {}, h("b", {}, p.name), " ", h("span", { class: "muted" }, p.temp ? "(仮)" : p.id)),
-      h("td", {}, sel), ...inputs.map((el) => h("td", {}, el, "%")),
-      h("td", {}, autoMinInput(from, "来る時刻 (開始からの分)"), " – ", autoMinInput(to, "抜ける時刻 (開始からの分)"), " 分"));
+      h("td", {}, sel), ...inputs.map((el) => h("td", {}, el, "%")));
     tr.dataset.id = p.id;
     autoTierApply(tr);
     return tr;
@@ -513,7 +484,7 @@ function autoRenderPlayers() {
       });
       autoStore();
     } }, "全員に入れる")),
-    h("td", {}, allTier), ...all.map((el) => h("td", {}, el, "%")), h("td", {}));
+    h("td", {}, allTier), ...all.map((el) => h("td", {}, el, "%")));
   body.replaceChildren(allRow, ...rows);
   $("#auto-run").disabled = !!autoRunning;
 }
@@ -525,13 +496,6 @@ function autoStore() {
   for (const tr of $("#auto-players").querySelectorAll("tr[data-id]")) {
     s.power[tr.dataset.id] = [...tr.querySelectorAll(".auto-pct")].map((el, k) => autoNum(el, 0, 100) ?? AUTO_POWER[k]);
     s.tier[tr.dataset.id] = Number(tr.querySelector(".auto-tier").value);
-    const [from, to] = [...tr.querySelectorAll(".auto-min")].map((el) => {
-      const v = Number(el.value);
-      return el.value.trim() !== "" && Number.isFinite(v) ? clamp(Math.round(v * 60), 0, CHART_SEC) : null;
-    });
-    const name = tr.querySelector("b").textContent;
-    if (from === null || to === null || from >= to) errors.push(`${name} の参加時間は、0〜60 分で「来る < 抜ける」にしてください`);
-    else s.avail[tr.dataset.id] = [from, to];
   }
   const low = $("#auto-realm-low").value.split(/[\s,、]+/).filter(Boolean).map(Number);
   if (low.length === 10 && low.every((x) => Number.isInteger(x) && x >= 1 && x <= MAX_BATTLE)) s.realmLow = low;
@@ -556,8 +520,7 @@ async function runAuto() {
   const players = autoPlayers();
   const power = players.map((p) => s.power[p.id].map((x) => x / 100));
   const tier = players.map((p) => autoTierOf(s, p.id));
-  const avail = players.map((p) => autoAvailOf(s, p.id));
-  const cfg = { lag: timelag(), cool: blockLen(), margin: s.margin, realmLow: s.realmLow, killSec: s.killSec, grindSec: s.grindSec, topSec: s.topSec, tier, avail };
+  const cfg = { lag: timelag(), cool: blockLen(), margin: s.margin, realmLow: s.realmLow, killSec: s.killSec, grindSec: s.grindSec, topSec: s.topSec, tier };
   const masked = autoMask(power, tier);
   if (!tier.some((t) => t >= 1)) {
     autoLog("Realm を担当できる人がいないので、Lv1 の Realm から先へ進めません", "err");
@@ -620,7 +583,7 @@ async function runAuto() {
 }
 
 function bindAuto() {
-  $("#btn-auto").addEventListener("click", () => openAutoDialog());
+  $("#btn-auto").addEventListener("click", openAutoDialog);
   $("#auto-close").addEventListener("click", () => $("#auto-dialog").close());
   $("#auto-run").addEventListener("click", runAuto);
   $("#auto-stop").addEventListener("click", () => { if (autoRunning) autoRunning.stop = true; });
