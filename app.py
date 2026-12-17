@@ -18,6 +18,7 @@ from ChartLib import (BASE_DIR, BOSSES, REGULAR_BOSSES, IMAGE_KEYS, COOL_TIME, M
                       parse, split_action, generate_detail, generate_chart, calc_level)
 from store import make_store, NotFound
 from archive import make_plan_archive, SESSION_PREFIX
+import mcp_server
 
 MAX_TEXT = 200_000
 
@@ -264,6 +265,10 @@ def render_png(text, config):
             raise InputError("画像生成に失敗しました: {}".format(e))
         with open(dst, "rb") as f:
             return f.read()
+
+
+# AI クライアント向けの MCP (/mcp)。環境変数 MCP_TOKEN があるときだけ有効
+mcp_server.register(app, validate, load_config, lambda: limiter, MAX_TEXT, TooMany)
 
 
 # ---------------------------------------------------------------- 進行管理

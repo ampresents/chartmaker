@@ -31,6 +31,7 @@ generate_chart("./src/<name>.txt", "./output/<name>.png", json.load(open("config
 - `test_app.py`: the Flask API through the test client, including the tracker's kill/undo rules (409s) and the Discord notify/clear/pause/discard flow and `GET .../text` (`send_discord` and `delete_discord` are monkeypatched, so nothing reaches Discord). It imports `app` with `STORE` and `PLAN_BUCKET` unset, so it uses `MemoryStore` and saves nothing.
 - `test_archive.py`: the Cloud Storage file names and the per-prefix daily sequence, against a fake bucket.
 - `test_store.py`: version bumps, the 5h expiry (never extended), `CachedStore` reuse, and `delete`.
+- `test_mcp.py`: `/mcp` (token auth, JSON-RPC handshake, notifications, batch, rate limit) and the three tools, including a `make_link` round trip (inflate the hash back to the txt).
 - `test_chart_image.py` renders `tests/fixtures/plan_full.txt` (all display flags, short and long battles, rates < 1, 11 floors) and `plan_plain.txt` (no flags, `display_remaining`), and compares them with `tests/golden/*.png` pixel for pixel. On a mismatch, it writes the actual image and a copy with the differing pixels painted red to pytest's tmp dir. After an intended drawing change, check the images by eye, then run with `UPDATE_GOLDEN=1` to rewrite the goldens. Run this test before bumping Pillow or OpenCV.
 - The fixtures use fictional players. Never put real plans from `src/` (real player names) into `tests/`.
 - `tests/` and `requirements-dev.txt` are excluded from the container (`.dockerignore`).
@@ -123,6 +124,20 @@ py -3.11 -m venv .venv
   - Stats has a クリティカルパス section: the top `CRIT_TOP` (10) by 10 s loss, each jumping to its block.
 - The plan is to deploy publicly on Google Cloud (Cloud Run with gunicorn). Keep the server stateless.
 
+## MCP server (`/mcp`, `mcp_server.py`)
+
+An experiment: the owner connects Claude (a paid plan) to ChartMaker as a custom connector and asks for plans in plain words. The AI runs on the user's own Claude account; the server only computes and stores nothing.
+
+- `mcp_server.register(app, validate, load_config, get_limiter, MAX_TEXT, TooMany)` (called from `app.py`) adds `POST /mcp`: Streamable HTTP, stateless, plain JSON responses (no SSE, no `Mcp-Session-Id`). `GET`/`DELETE` are 405. Notifications get 202; a JSON array is handled as a batch.
+- Enabled only when the `MCP_TOKEN` env var is set (otherwise 404). Requests must send `Authorization: Bearer <MCP_TOKEN>` (the `Bearer ` prefix is optional; compared with `hmac.compare_digest`), else 401. Rate limit `LIMIT_MCP` (120/60 s) is counted per token, not per IP, because Claude's requests come from shared addresses.
+- Protocol: `initialize` answers with the client's version when it is in `PROTOCOL_VERSIONS` (2025-03-26 / 06-18 / 11-25), else `PROTOCOL_DEFAULT`, plus `instructions` (the workflow: get_rules → ask → write → simulate until clean → make_link; never state scores not from simulate). `server/discover` (2026-07-28) deliberately returns -32601, so modern clients fall back to `initialize` (checked with the official Python SDK 2.3 in `auto` and `legacy` modes). Implementing the 2026-07-28 stateless protocol would need `supportedVersions`, `result_type`, per-request `_meta` versions and -32022 errors.
+- Tools (all `readOnlyHint`; input errors come back as `isError` results, not JSON-RPC errors):
+  - `get_rules`: the raid-plan skill's `references/rules.md`, `scoring.md`, `strategy.md`, `format.md` and `examples/sample.txt` (HTML comments, i.e. the user's TODO notes, stripped), plus ChartMaker defaults (boss colors blue/red/green/yellow, `::timelag=1`, team names from `config.json`, 20 players, 0–3600 s, no dead sorties). `.dockerignore` lets exactly those two folders into the container (`.claude/*` with `!` per level, because `.gcloudignore` follows gitignore rules and can't re-include inside an excluded folder).
+  - `simulate {plan_text, show_battles?}`: `check_lines` reports every bad action line (format, numbers, negative wait, battle < 1 s, rate outside 0–1) before `ChartLib.parse` (which stops at the first), then `validate(check_images=False)`, `generate_detail` and `calc_level`. Report: est/max score, reached Lv, warnings (battle ending past 3600, level-0 battles, dead sorties = push at or after that boss's kill on the battle's floor, as in stats), the floor table (open + kill times), and per player sorties/Realm/score/free slots with the gaps (same counting as stats). `show_battles` adds every battle.
+  - `make_link {plan_text}`: refuses plans with errors, else returns `<base>/#plan=<deflate-raw + base64url of the txt>` (the editor's `SHARE_PREFIX_TEXT` form, which `loadSharedPlan` imports). The base is `PUBLIC_URL` if set, else the request root, forced to https on Cloud Run (`K_SERVICE`).
+- Deploy: `deploy/mcp_token.sh` (once, or again to rotate) creates the Secret Manager secret `chartmaker-mcp-token` with a random token, grants `chartmaker-run` `secretAccessor` on it, and prints the token. `deploy/deploy.sh` passes it as `MCP_TOKEN` (`--update-secrets`) when the secret exists.
+- In Claude: Settings → Connectors → Add custom connector, URL `https://<service>/mcp`, a static credential header `Authorization: Bearer <token>`.
+
 ## Progress tracker (`/tracker`, `web/tracker.*`, `store.py`)
 
 It replaces the old in-game app that read `cleartime.json` and `detail.json`. Operators press a kill button for each boss, and every device showing the same URL stays in sync.
@@ -174,6 +189,7 @@ Run these from the repo root in Git Bash, with `PROJECT=<id>` set:
 - `deploy/setup.sh` runs once. It enables the APIs, creates Firestore with a TTL on `expire_at`, and creates the `chartmaker-run` service account with `roles/datastore.user`. It also creates the plan bucket (`PLAN_BUCKET`, default `chartmaker-output`) if missing and grants the service account only list + create on it (`objectViewer`, `objectCreator`), so the app cannot overwrite or delete saved plans.
 - `.gcloudignore` only does `#!include:.dockerignore`, so edit the exclusions in `.dockerignore`.
 - `deploy/deploy.sh` runs `gcloud run deploy --source .`. It uses `--max-instances` (default 1, which is the main cost cap), `--min-instances=0`, `--concurrency=32`, `STORE=firestore`, and `PLAN_BUCKET` (default `chartmaker-output`; `PLAN_BUCKET=` disables saving), and `SUPPORT_URL` (default the OFUSE page; `SUPPORT_URL=` hides the link). The env vars are passed with gcloud's `^@^` delimiter so a URL may contain commas. It also sets an Artifact Registry cleanup policy (keep the 2 newest images) and a lifecycle rule that deletes the uploaded source zips in `gs://run-sources-<project>-<region>` after 7 days.
+- `deploy/mcp_token.sh` creates the MCP token secret (see MCP server); `deploy.sh` passes it to the service when it exists.
 - `deploy/budget.sh` creates a budget (default `BUDGET=1000JPY`) that publishes to Pub/Sub topic `billing-alerts`. The `stop-billing` function (`deploy/billing_guard/`) unlinks the project's billing account once cost exceeds the budget. Set `DRY_RUN=1` to deploy it in log-only mode.
 
 The cost guards inside the app are per-process:
@@ -185,7 +201,7 @@ gunicorn runs 1 worker × 16 threads, so these guards share one process.
 
 ## Plan-writing skill (`.claude/skills/raid-plan/`)
 
-A Claude Code skill for writing plans by hand with Claude, independent of the app. `scripts/simulate.py` is a standalone (stdlib-only) mirror of `parse`/`calc_level`/`generate_detail` that reports the score, floor clear times, errors and idle gaps; keep it in sync with ChartLib when the rules change. The `references/*.md` files are written by the user. `.claude/` is excluded from the container.
+A Claude Code skill for writing plans by hand with Claude, independent of the app. `scripts/simulate.py` is a standalone (stdlib-only) mirror of `parse`/`calc_level`/`generate_detail` that reports the score, floor clear times, errors and idle gaps; keep it in sync with ChartLib when the rules change. The `references/*.md` files are written by the user. `.claude/` is excluded from the container, except `references/` and `examples/`, which the MCP `get_rules` tool serves.
 
 ## Input schedule format (`src/*.txt`, parsed by `parse`)
 

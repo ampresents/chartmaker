@@ -12,4 +12,12 @@ README.md
 CLAUDE.md
 tests/
 requirements-dev.txt
-.claude/
+# .claude/ は MCP の get_rules が読む作戦作りの資料 (raid-plan スキルの references と examples) だけ入れる。
+# .gcloudignore (gitignore と同じ書き方) は除外した親の中を戻せないので、階層ごとに * と ! で絞る
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/raid-plan/
+.claude/skills/raid-plan/*
+!.claude/skills/raid-plan/references/
+!.claude/skills/raid-plan/examples/
